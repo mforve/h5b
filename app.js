@@ -1,4 +1,4 @@
-const API = "./api.php";
+const API = "./app.php";
 
 async function apiGet(path, params={}) {
   const url = new URL(API, window.location.href);
@@ -23,7 +23,7 @@ async function apiSend(path, method, body) {
 
 
 // app.js
-import { loadState, saveState, exportState, importStateFromFile } from "./storage.js";
+import { exportState, importStateFromFile } from "./storage.js";
 import {
   ROOMS, SOURCES, dow,
   startOfDay, addDays, toISODate, sameDay,
@@ -93,7 +93,57 @@ const closePricesBtn = $("closePrices");
 const priceListEl = $("priceList");
 
 /* ------------------------------- State -------------------------------- */
-let { bookings, rates } = loadState();
+let bookings = [];
+let rates = [];
+
+const toUiRoomId = (roomId) => {
+  if (typeof roomId === "string" && roomId.startsWith("room-")) return roomId;
+  return `room-${roomId}`;
+};
+
+const toApiRoomId = (roomId) => {
+  if (typeof roomId === "number") return roomId;
+  if (typeof roomId === "string" && roomId.startsWith("room-")) {
+    return Number(roomId.replace("room-", ""));
+  }
+  return Number(roomId);
+};
+
+function mapBookingFromApi(b) {
+  return {
+    ...b,
+    roomIds: (b.roomIds || []).map(toUiRoomId),
+  };
+}
+
+function mapRateFromApi(r) {
+  return {
+    id: r.id,
+    roomId: toUiRoomId(r.room_id),
+    startDate: r.start_date,
+    endDate: r.end_date,
+    price: Number(r.price || 0),
+  };
+}
+
+async function reloadFromApi() {
+  const [roomsRes, bookingsRes, ratesRes] = await Promise.all([
+    apiGet("rooms"),
+    apiGet("bookings"),
+    apiGet("rates"),
+  ]);
+
+  if (Array.isArray(roomsRes.rooms) && roomsRes.rooms.length) {
+    ROOMS.splice(0, ROOMS.length, ...roomsRes.rooms.map((r) => ({
+      id: toUiRoomId(r.id),
+      name: r.name || `Номер ${r.id}`
+    })));
+    fillPriceRoomSelect();
+  }
+
+  bookings = Array.isArray(bookingsRes.bookings) ? bookingsRes.bookings.map(mapBookingFromApi) : [];
+  rates = Array.isArray(ratesRes.rates) ? ratesRes.rates.map(mapRateFromApi) : [];
+}
 
 let anchorDate = startOfDay(new Date());
 let viewMode = viewModeEl?.value || "period"; // period | month
@@ -139,7 +189,7 @@ fillPriceRoomSelect();
 
 /* ------------------------------- Storage ------------------------------- */
 function save() {
-  saveState({ bookings, rates });
+  // Data is persisted to MySQL through API requests.
 }
 
 /* ---------------------------- View / Days ------------------------------ */
@@ -490,10 +540,16 @@ function validateAndBuild() {
   };
 }
 
-function upsertBooking(b) {
-  bookings = bookings.filter(x => x.id !== b.id).concat([b])
-    .sort((a, b) => new Date(a.startISO) - new Date(b.startISO));
-  save();
+async function upsertBooking(b) {
+  const payload = {
+    ...b,
+    roomIds: (b.roomIds || []).map(toApiRoomId),
+  };
+
+  if (editingId) await apiSend(`bookings/${editingId}`, "PUT", payload);
+  else await apiSend("bookings", "POST", payload);
+
+  await reloadFromApi();
 }
 
 /* ------------------------- Live totals recalculation ------------------- */
@@ -589,11 +645,14 @@ function renderPricesList() {
     const btn = el.querySelector("button");
     btn.addEventListener("click", () => {
       if (!confirm("Удалить период цены?")) return;
-      rates = rates.filter(x => x.id !== r.id);
-      save();
-      renderPricesList();
-      recalcTotalsLive();
-      render(); // чтобы цены в ячейках обновились
+      apiSend(`rates/${r.id}`, "DELETE")
+        .then(reloadFromApi)
+        .then(() => {
+          renderPricesList();
+          recalcTotalsLive();
+          render(); // чтобы цены в ячейках обновились
+        })
+        .catch(() => alert("Не удалось удалить период цены"));
     });
 
     priceListEl.appendChild(el);
@@ -877,24 +936,34 @@ on($("closeModal"), "click", closeModal);
 on($("cancelBtn"), "click", closeModal);
 on(modalBack, "click", (e) => { if (e.target === modalBack) closeModal(); });
 
-on($("saveBtn"), "click", () => {
+on($("saveBtn"), "click", async () => {
   const res = validateAndBuild();
   if (!res.ok) { showError(res.msg); return; }
-  showError("");
-  upsertBooking(res.booking);
-  closeModal();
-  render();
-  renderClientDropdown();
+
+  try {
+    showError("");
+    await upsertBooking(res.booking);
+    closeModal();
+    render();
+    renderClientDropdown();
+  } catch (e) {
+    showError(e?.message || "Не удалось сохранить бронь");
+  }
 });
 
-on(deleteBtn, "click", () => {
+on(deleteBtn, "click", async () => {
   if (!editingId) return;
   if (!confirm("Удалить бронь?")) return;
-  bookings = bookings.filter(b => b.id !== editingId);
-  save();
-  closeModal();
-  render();
-  renderClientDropdown();
+
+  try {
+    await apiSend(`bookings/${editingId}`, "DELETE");
+    await reloadFromApi();
+    closeModal();
+    render();
+    renderClientDropdown();
+  } catch (e) {
+    showError(e?.message || "Не удалось удалить бронь");
+  }
 });
 
 // Live totals recalculation (inputs)
@@ -924,11 +993,19 @@ on(addPriceBtn, "click", () => {
     return;
   }
 
-  rates.push({ id: uid(), roomId, startDate: s, endDate: e, price });
-  save();
-  renderPricesList();
-  recalcTotalsLive();
-  render(); // чтобы цены появились в ячейках
+  apiSend("rates", "POST", {
+    room_id: toApiRoomId(roomId),
+    start_date: s,
+    end_date: e,
+    price,
+  })
+    .then(reloadFromApi)
+    .then(() => {
+      renderPricesList();
+      recalcTotalsLive();
+      render(); // чтобы цены появились в ячейках
+    })
+    .catch((e) => alert(e?.message || "Не удалось сохранить цену"));
 });
 
 // Export / Import / Clear
@@ -940,12 +1017,8 @@ on(importFile, "change", async () => {
   const file = importFile.files && importFile.files[0];
   if (!file) return;
   try {
-    const state = await importStateFromFile(file);
-    bookings = Array.isArray(state.bookings) ? state.bookings : [];
-    rates = Array.isArray(state.rates) ? state.rates : [];
-    save();
-    render();
-    renderClientDropdown();
+    await importStateFromFile(file);
+    alert("Импорт JSON в режиме MySQL отключён. Используйте API для миграции данных.");
   } catch {
     // ignore
   }
@@ -953,13 +1026,7 @@ on(importFile, "change", async () => {
 });
 
 on($("clearBtn"), "click", () => {
-  if (!confirm("Очистить ВСЕ бронирования и цены?")) return;
-  bookings = [];
-  rates = [];
-  clientFilterKey = null;
-  save();
-  render();
-  renderClientDropdown();
+  alert("Массовая очистка через UI отключена в режиме MySQL.");
 });
 
 // Prices list initial render safety
@@ -969,8 +1036,19 @@ function ensurePriceListInit() {
 }
 
 /* ------------------------------- Init --------------------------------- */
-render();
-renderClientDropdown();
-ensurePriceListInit();
-updateClientPill();
-recalcTotalsLive();
+async function init() {
+  try {
+    await reloadFromApi();
+  } catch (e) {
+    console.error("API init failed", e);
+    alert("Не удалось загрузить данные из MySQL API");
+  }
+
+  render();
+  renderClientDropdown();
+  ensurePriceListInit();
+  updateClientPill();
+  recalcTotalsLive();
+}
+
+init();
